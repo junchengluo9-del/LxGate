@@ -21,6 +21,14 @@ func terminate(cmd *exec.Cmd, wait <-chan error, grace time.Duration) {
 	if cmd == nil || cmd.Process == nil {
 		return
 	}
+	// Cancellation and exit can be ready at the same time, and a pid that Wait
+	// already reaped may belong to another process by now: signalling the group
+	// then would hit something unrelated.
+	select {
+	case <-wait:
+		return
+	default:
+	}
 	pid := cmd.Process.Pid
 	// A setsid child leads its own process group, so -pid reaches openvpn too.
 	_ = syscall.Kill(-pid, syscall.SIGTERM)

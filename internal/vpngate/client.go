@@ -22,6 +22,11 @@ var ErrEngineUnavailable = errors.New("vpngate engine is not reachable")
 // forever into the panel's memory.
 const maxResponseBytes = 8 << 20
 
+// maxErrorBodyBytes caps what an error response contributes to the message the
+// panel sends back to the browser, so a chatty engine cannot push megabytes of
+// text into a UI toast.
+const maxErrorBodyBytes = 2 << 10
+
 // Client talks to the engine's loopback HTTP API, presenting the shared token.
 type Client struct {
 	baseURL string
@@ -103,13 +108,22 @@ func (c *Client) do(ctx context.Context, method, path string, body []byte) ([]by
 	}
 	defer func() { _ = resp.Body.Close() }()
 
-	limited := io.LimitReader(resp.Body, maxResponseBytes)
+	// One byte past the cap is read on purpose: an oversized body must be
+	// reported as such instead of being truncated into a JSON parse error.
+	limited := io.LimitReader(resp.Body, maxResponseBytes+1)
 	data, readErr := io.ReadAll(limited)
 	if readErr != nil {
 		return nil, fmt.Errorf("%w: read response: %v", ErrEngineUnavailable, readErr)
 	}
+	if len(data) > maxResponseBytes {
+		return nil, fmt.Errorf("%w: engine response exceeds %d bytes", ErrEngineUnavailable, maxResponseBytes)
+	}
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
-		return nil, &APIError{Status: resp.StatusCode, Body: strings.TrimSpace(string(data))}
+		body := strings.TrimSpace(string(data))
+		if len(body) > maxErrorBodyBytes {
+			body = body[:maxErrorBodyBytes] + "…"
+		}
+		return nil, &APIError{Status: resp.StatusCode, Body: body}
 	}
 	return data, nil
 }

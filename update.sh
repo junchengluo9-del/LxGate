@@ -647,7 +647,20 @@ require_repo_files() {
 }
 
 update_lxgate() {
+    xui_folder="${xui_folder%/}"
+    # The install step unpacks the archive next to the installation and then
+    # works inside the unpacked lxgate/ directory, so it only works when the
+    # installation directory itself is named lxgate. With any other name the
+    # old files would be deleted first and the new ones would land in the wrong
+    # place, leaving a panel that cannot start: refuse before anything is
+    # touched.
+    if [[ "$(basename "${xui_folder}")" != "lxgate" ]]; then
+        _fail "ERROR: This updater only supports an installation directory named 'lxgate' (found '${xui_folder}'). Nothing was changed. Update by hand: stop the service, unpack lxgate-linux-$(arch).tar.gz into '${xui_folder}', then start the service again."
+    fi
     cd ${xui_folder%/lxgate}/
+    # One absolute path for the archive: download, checksum, cleanup and
+    # extraction must all refer to the same file.
+    local archive="${xui_folder}-linux-$(arch).tar.gz"
 
     load_xui_env
 
@@ -695,17 +708,16 @@ update_lxgate() {
     # The unit files are only fetched when the release tarball lacks them, so
     # they are checked at that point instead of here.
     [[ $release == "alpine" ]] && require_repo_files "${script_ref}" "lxgate.rc"
-    if ! _download_release_asset "${tag_version}" "lxgate-linux-$(arch).tar.gz" "${xui_folder}-linux-$(arch).tar.gz"; then
+    if ! _download_release_asset "${tag_version}" "lxgate-linux-$(arch).tar.gz" "${archive}"; then
         _fail "ERROR: Failed to download lxgate, please be sure that your server can access GitHub"
     fi
-    if [[ ! -s ${xui_folder}-linux-$(arch).tar.gz ]]; then
-        rm ${xui_folder}-linux-$(arch).tar.gz -f > /dev/null 2>&1
+    if [[ ! -s "${archive}" ]]; then
+        rm -f "${archive}" > /dev/null 2>&1
         _fail "ERROR: Downloaded lxgate release archive is empty, please be sure that your server can access GitHub"
     fi
     # Releases publish <asset>.sha256 next to each archive. A mismatch or a
     # failed sidecar download aborts the update; only a 404 (releases
     # predating the sidecar) is tolerated with a warning.
-    archive="${xui_folder}-linux-$(arch).tar.gz"
     rm -f "${archive}.sha256"
     if _download_release_asset "${tag_version}" "lxgate-linux-$(arch).tar.gz.sha256" "${archive}.sha256"; then
         sidecar_code="200"
@@ -747,6 +759,17 @@ update_lxgate() {
         fi
     fi
 
+    # Everything below stops the service and deletes the old files, so a broken
+    # or mis-shaped archive has to be rejected while the installation is intact.
+    if ! tar -tzf "${archive}" > /dev/null 2>&1; then
+        rm -f "${archive}"
+        _fail "ERROR: Downloaded lxgate release archive cannot be read; the current installation is untouched"
+    fi
+    if ! tar -tzf "${archive}" | grep -qE '(^|/)lxgate/lxgate$'; then
+        rm -f "${archive}"
+        _fail "ERROR: Downloaded lxgate release archive does not contain the lxgate binary; the current installation is untouched"
+    fi
+
     if [[ -e ${xui_folder}/ ]]; then
         echo -e "${green}Stopping lxgate...${plain}"
         if [[ $release == "alpine" ]]; then
@@ -756,7 +779,7 @@ update_lxgate() {
                 echo -e "${green}Removing old service unit version...${plain}"
                 rm -f /etc/init.d/lxgate > /dev/null 2>&1
             else
-                rm lxgate-linux-$(arch).tar.gz -f > /dev/null 2>&1
+                rm -f "${archive}" > /dev/null 2>&1
                 _fail "ERROR: lxgate service unit not installed."
             fi
         else
@@ -767,7 +790,7 @@ update_lxgate() {
                 rm ${xui_service}/lxgate.service -f > /dev/null 2>&1
                 systemctl daemon-reload > /dev/null 2>&1
             else
-                rm lxgate-linux-$(arch).tar.gz -f > /dev/null 2>&1
+                rm -f "${archive}" > /dev/null 2>&1
                 _fail "ERROR: lxgate systemd unit not installed."
             fi
         fi
@@ -814,18 +837,18 @@ update_lxgate() {
         rm ${xui_folder}/bin/tuic-server -f > /dev/null 2>&1
         rm ${xui_folder}/bin/tuic -rf > /dev/null 2>&1
     else
-        rm lxgate-linux-$(arch).tar.gz -f > /dev/null 2>&1
+        rm -f "${archive}" > /dev/null 2>&1
         _fail "ERROR: lxgate not installed."
     fi
 
     echo -e "${green}Installing new lxgate version...${plain}"
-    tar zxvf lxgate-linux-$(arch).tar.gz > /dev/null 2>&1
+    tar zxvf "${archive}" > /dev/null 2>&1
     if [[ $? -ne 0 ]]; then
-        rm lxgate-linux-$(arch).tar.gz -f > /dev/null 2>&1
+        rm -f "${archive}" > /dev/null 2>&1
         _fail "ERROR: Failed to extract the lxgate release archive -- the previous installation has already been removed, so the panel will not start until this is fixed; try running the update again"
     fi
-    rm lxgate-linux-$(arch).tar.gz -f > /dev/null 2>&1
-    cd lxgate > /dev/null 2>&1
+    rm -f "${archive}" > /dev/null 2>&1
+    cd "${xui_folder}" > /dev/null 2>&1
     if [[ $? -ne 0 || ! -s lxgate ]]; then
         _fail "ERROR: Extracted lxgate archive is missing the lxgate binary -- the previous installation has already been removed, so the panel will not start until this is fixed; try running the update again"
     fi

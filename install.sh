@@ -1894,7 +1894,21 @@ require_repo_files() {
 }
 
 install_lxgate() {
+    xui_folder="${xui_folder%/}"
+    # The install step unpacks the archive next to the installation and then
+    # works inside the unpacked lxgate/ directory, so it only works when the
+    # installation directory itself is named lxgate. With any other name an
+    # existing installation would be deleted first and the new files would land
+    # in the wrong place: refuse before anything is touched.
+    if [[ "$(basename "${xui_folder}")" != "lxgate" ]]; then
+        echo -e "${red}This installer only supports an installation directory named 'lxgate' (found '${xui_folder}'). Nothing was changed.${plain}"
+        echo -e "${red}Install into the default path, or unpack lxgate-linux-$(arch).tar.gz into '${xui_folder}' by hand.${plain}"
+        exit 1
+    fi
     cd ${xui_folder%/lxgate}/
+    # One absolute path for the archive: download, checksum, cleanup and
+    # extraction must all refer to the same file.
+    local archive="${xui_folder}-linux-$(arch).tar.gz"
 
     # Download resources
     if [ $# == 0 ]; then
@@ -1983,6 +1997,19 @@ install_lxgate() {
         exit 1
     fi
 
+    # The steps below stop the service and delete the old installation, so a
+    # broken or mis-shaped archive has to be rejected while it is still intact.
+    if ! tar -tzf "${archive}" > /dev/null 2>&1; then
+        rm -f "${archive}" "${xui_script_temp}"
+        echo -e "${red}Downloaded lxgate release archive cannot be read; the current installation is untouched${plain}"
+        exit 1
+    fi
+    if ! tar -tzf "${archive}" | grep -qE '(^|/)lxgate/lxgate$'; then
+        rm -f "${archive}" "${xui_script_temp}"
+        echo -e "${red}Downloaded lxgate release archive does not contain the lxgate binary; the current installation is untouched${plain}"
+        exit 1
+    fi
+
     # Stop lxgate service and remove old resources
     local custom_bin_backup=""
     if [[ -e ${xui_folder}/ ]]; then
@@ -2026,16 +2053,16 @@ install_lxgate() {
     fi
 
     # Extract resources and set permissions
-    tar zxvf lxgate-linux-$(arch).tar.gz
+    tar zxvf "${archive}"
     if [[ $? -ne 0 ]]; then
-        rm lxgate-linux-$(arch).tar.gz -f
+        rm -f "${archive}"
         rm -f "${xui_script_temp}"
         echo -e "${red}Failed to extract the lxgate release archive -- the previous installation has already been removed, so the panel will not start until this is fixed; try running the installer again${plain}"
         exit 1
     fi
-    rm lxgate-linux-$(arch).tar.gz -f
+    rm -f "${archive}"
 
-    cd lxgate
+    cd "${xui_folder}"
     if [[ $? -ne 0 || ! -s lxgate ]]; then
         rm -f "${xui_script_temp}"
         echo -e "${red}Extracted lxgate archive is missing the lxgate binary -- the previous installation has already been removed, so the panel will not start until this is fixed; try running the installer again${plain}"

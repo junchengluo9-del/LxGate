@@ -25,6 +25,30 @@ TUN_DEVICE_BYTES = TUN_DEVICE.encode()
 MAX_PROXY_CONNECTIONS = parse_positive_int(os.environ.get("LOCAL_PROXY_MAX_CONNECTIONS"), 256)
 proxy_connection_sem = threading.BoundedSemaphore(MAX_PROXY_CONNECTIONS)
 
+# Listening sockets of the running proxies, keyed by port, so an exit that is
+# deleted can stop its own listener instead of leaving the port bound and the
+# accept loop running forever.
+_proxy_servers: dict[int, socket.socket] = {}
+_proxy_servers_lock = threading.Lock()
+
+
+def stop_proxy_server(port: int) -> bool:
+    """Close the listener bound to port. Returns whether one was running."""
+    with _proxy_servers_lock:
+        server = _proxy_servers.pop(port, None)
+    if server is None:
+        return False
+    # shutdown() wakes a thread blocked in accept(); close() alone may not.
+    try:
+        server.shutdown(socket.SHUT_RDWR)
+    except OSError:
+        pass
+    try:
+        server.close()
+    except OSError:
+        pass
+    return True
+
 def parse_int(value: Any) -> int:
     try:
         return int(value)
@@ -480,6 +504,9 @@ def start_proxy_server(host: str, port: int, device: str | None = None) -> None:
             print(f"[ERROR] Failed to start HTTP/SOCKS5 proxy on {host}:{port}: {diag_msg}", flush=True)
             return
 
+    with _proxy_servers_lock:
+        _proxy_servers[port] = server
+
     while True:
         try:
             client, address = server.accept()
@@ -499,5 +526,10 @@ def start_proxy_server(host: str, port: int, device: str | None = None) -> None:
 
             threading.Thread(target=run_client, daemon=True).start()
         except Exception as e:
+            # stop_proxy_server() closed this listener: the exit is gone, so the
+            # loop must end instead of retrying accept() on a dead socket.
+            if server.fileno() < 0:
+                print(f"HTTP/SOCKS5 proxy on {host}:{port} stopped", flush=True)
+                return
             print(f"[ERROR] Proxy accept failed: {e}", flush=True)
             time.sleep(0.5)

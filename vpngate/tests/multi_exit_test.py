@@ -117,7 +117,11 @@ class ExitSandbox(unittest.TestCase):
         self.cleaned: list[int] = []
         self.spawned: list[tuple[str, str]] = []
 
-        vm.setup_policy_routing = lambda interface=None, table=None: self.routes.append((interface, table))
+        def fake_setup(interface=None, table=None):
+            self.routes.append((interface, table))
+            return True
+
+        vm.setup_policy_routing = fake_setup
         vm.cleanup_policy_routing = lambda table=None: self.cleaned.append(table)
 
         def fake_run(config_file, keep_alive, route_nopull, timeout=None, dev=None, slot_id=None):

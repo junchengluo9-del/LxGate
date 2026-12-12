@@ -5033,7 +5033,7 @@
     },
     {
       "name": "System & Update",
-      "description": "In-app version check and update trigger. The version check reads GitHub Releases of the release repository; the update either starts the native updater (binary replaced, database and vpngate_data preserved) or returns the docker compose command for container deployments."
+      "description": "In-app version check and update trigger. The version check reads GitHub Releases of the public release repository with no credential: it offers the newest published release and, while the repository has none, the rolling dev-latest build. One answer is reused for five minutes. The update either starts the native updater (binary replaced, database and vpngate_data preserved) or returns the docker compose command for container deployments."
     },
     {
       "name": "WebSocket",
@@ -16854,12 +16854,545 @@
         }
       }
     },
+    "/panel/api/vpngate/exits": {
+      "get": {
+        "tags": [
+          "VPNGate Exit"
+        ],
+        "summary": "Every exit slot (name, device, policy table, loopback proxy port, running node, routing policy, health), the host memory budget (total / available / reserve / per tunnel / how many more tunnels fit), the per-inbound binding read from the Xray template, and the inbound options a binding can name.",
+        "operationId": "get_panel_api_vpngate_exits",
+        "responses": {
+          "200": {
+            "description": "Successful response",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "properties": {
+                    "success": {
+                      "type": "boolean"
+                    },
+                    "msg": {
+                      "type": "string"
+                    },
+                    "obj": {}
+                  }
+                }
+              }
+            }
+          }
+        }
+      },
+      "post": {
+        "tags": [
+          "VPNGate Exit"
+        ],
+        "summary": "Create an exit slot. The engine assigns a free device (lxgtunN), policy table (100+N) and loopback proxy port, registers its vpngate-out-N outbound and does not connect it until asked.",
+        "operationId": "post_panel_api_vpngate_exits",
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object",
+                "properties": {
+                  "name": {
+                    "type": "string",
+                    "description": "Display name for the new exit."
+                  }
+                },
+                "required": [
+                  "name"
+                ]
+              },
+              "example": {
+                "name": "日本住宅 2"
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "Successful response",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "properties": {
+                    "success": {
+                      "type": "boolean"
+                    },
+                    "msg": {
+                      "type": "string"
+                    },
+                    "obj": {}
+                  }
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/panel/api/vpngate/exits/bindings": {
+      "get": {
+        "tags": [
+          "VPNGate Exit"
+        ],
+        "summary": "Alias of GET /panel/api/vpngate/exits, kept for clients that read the inbound bindings by name.",
+        "operationId": "get_panel_api_vpngate_exits_bindings",
+        "responses": {
+          "200": {
+            "description": "Successful response",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "properties": {
+                    "success": {
+                      "type": "boolean"
+                    },
+                    "msg": {
+                      "type": "string"
+                    },
+                    "obj": {}
+                  }
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/panel/api/vpngate/exits/create": {
+      "post": {
+        "tags": [
+          "VPNGate Exit"
+        ],
+        "summary": "Alias of POST /panel/api/vpngate/exits: create an exit slot with the given display name.",
+        "operationId": "post_panel_api_vpngate_exits_create",
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object",
+                "properties": {
+                  "name": {
+                    "type": "string",
+                    "description": "Display name for the new exit."
+                  }
+                },
+                "required": [
+                  "name"
+                ]
+              },
+              "example": {
+                "name": "日本住宅 2"
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "Successful response",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "properties": {
+                    "success": {
+                      "type": "boolean"
+                    },
+                    "msg": {
+                      "type": "string"
+                    },
+                    "obj": {}
+                  }
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/panel/api/vpngate/exits/update": {
+      "post": {
+        "tags": [
+          "VPNGate Exit"
+        ],
+        "summary": "Rename an exit and/or change its routing policy (mode, country, IP type, favourites fallback). The new policy is evaluated immediately against the node that exit runs on.",
+        "operationId": "post_panel_api_vpngate_exits_update",
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object",
+                "properties": {
+                  "id": {
+                    "type": "string",
+                    "description": "Exit id, e.g. exit-2."
+                  },
+                  "name": {
+                    "type": "string",
+                    "description": "New display name."
+                  },
+                  "routing_mode": {
+                    "type": "string",
+                    "enum": [
+                      "auto",
+                      "fixed_region",
+                      "fixed_ip",
+                      "favorites"
+                    ],
+                    "description": "Routing strategy for this exit only."
+                  }
+                },
+                "required": [
+                  "id"
+                ]
+              },
+              "example": {
+                "id": "exit-2",
+                "name": "日本住宅",
+                "routing_mode": "fixed_region",
+                "force_country": "JP",
+                "routing_ip_type": "residential"
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "Successful response",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "properties": {
+                    "success": {
+                      "type": "boolean"
+                    },
+                    "msg": {
+                      "type": "string"
+                    },
+                    "obj": {}
+                  }
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/panel/api/vpngate/exits/delete": {
+      "post": {
+        "tags": [
+          "VPNGate Exit"
+        ],
+        "summary": "Delete an exit: its tunnel is stopped, its outbound and routing rule are removed from the Xray template, and the inbounds that used it fall back to direct. The default exit (exit-1) cannot be deleted.",
+        "operationId": "post_panel_api_vpngate_exits_delete",
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object",
+                "properties": {
+                  "id": {
+                    "type": "string",
+                    "description": "Exit id to delete."
+                  }
+                },
+                "required": [
+                  "id"
+                ]
+              },
+              "example": {
+                "id": "exit-2"
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "Successful response",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "properties": {
+                    "success": {
+                      "type": "boolean"
+                    },
+                    "msg": {
+                      "type": "string"
+                    },
+                    "obj": {}
+                  }
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/panel/api/vpngate/exits/connect": {
+      "post": {
+        "tags": [
+          "VPNGate Exit"
+        ],
+        "summary": "Connect one exit to one node (switching is the same call). A node can only serve one exit at a time, and a new tunnel is refused with an explanation when the host lacks memory for it.",
+        "operationId": "post_panel_api_vpngate_exits_connect",
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object",
+                "properties": {
+                  "exitId": {
+                    "type": "string",
+                    "description": "Target exit id."
+                  },
+                  "nodeId": {
+                    "type": "string",
+                    "description": "Node id from /nodes."
+                  }
+                },
+                "required": [
+                  "exitId",
+                  "nodeId"
+                ]
+              },
+              "example": {
+                "exitId": "exit-2",
+                "nodeId": "JP_1.2.3.4_1194_udp"
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "Successful response",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "properties": {
+                    "success": {
+                      "type": "boolean"
+                    },
+                    "msg": {
+                      "type": "string"
+                    },
+                    "obj": {}
+                  }
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/panel/api/vpngate/exits/auto-connect": {
+      "post": {
+        "tags": [
+          "VPNGate Exit"
+        ],
+        "summary": "Let one exit pick a node its saved policy accepts, skipping nodes other exits use.",
+        "operationId": "post_panel_api_vpngate_exits_auto_connect",
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object",
+                "properties": {
+                  "exitId": {
+                    "type": "string",
+                    "description": "Target exit id."
+                  }
+                },
+                "required": [
+                  "exitId"
+                ]
+              },
+              "example": {
+                "exitId": "exit-2"
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "Successful response",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "properties": {
+                    "success": {
+                      "type": "boolean"
+                    },
+                    "msg": {
+                      "type": "string"
+                    },
+                    "obj": {}
+                  }
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/panel/api/vpngate/exits/disconnect": {
+      "post": {
+        "tags": [
+          "VPNGate Exit"
+        ],
+        "summary": "Stop one exit's tunnel and disable its auto-connect. Other exits keep running.",
+        "operationId": "post_panel_api_vpngate_exits_disconnect",
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object",
+                "properties": {
+                  "exitId": {
+                    "type": "string",
+                    "description": "Target exit id."
+                  }
+                },
+                "required": [
+                  "exitId"
+                ]
+              },
+              "example": {
+                "exitId": "exit-2"
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "Successful response",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "properties": {
+                    "success": {
+                      "type": "boolean"
+                    },
+                    "msg": {
+                      "type": "string"
+                    },
+                    "obj": {}
+                  }
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/panel/api/vpngate/exits/bind": {
+      "post": {
+        "tags": [
+          "VPNGate Exit"
+        ],
+        "summary": "Send one inbound through one exit, or back to direct. The panel keeps one managed rule per exit (ruleTag vpngate-exit-N) ahead of any all-inbounds takeover rule and before the catch-all, then hot-applies it to Xray.",
+        "operationId": "post_panel_api_vpngate_exits_bind",
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object",
+                "properties": {
+                  "inboundTag": {
+                    "type": "string",
+                    "description": "Xray inbound tag."
+                  },
+                  "exitId": {
+                    "type": "string",
+                    "description": "Exit id, or empty for direct."
+                  }
+                },
+                "required": [
+                  "inboundTag"
+                ]
+              },
+              "example": {
+                "inboundTag": "in-15000",
+                "exitId": "exit-2"
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "Successful response",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "properties": {
+                    "success": {
+                      "type": "boolean"
+                    },
+                    "msg": {
+                      "type": "string"
+                    },
+                    "obj": {}
+                  }
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/panel/api/vpngate/exits/sync": {
+      "post": {
+        "tags": [
+          "VPNGate Exit"
+        ],
+        "summary": "Register a socks outbound in the Xray template for every exit the engine reports (vpngate-out, vpngate-out-2, …) and reload Xray.",
+        "operationId": "post_panel_api_vpngate_exits_sync",
+        "responses": {
+          "200": {
+            "description": "Successful response",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "properties": {
+                    "success": {
+                      "type": "boolean"
+                    },
+                    "msg": {
+                      "type": "string"
+                    },
+                    "obj": {}
+                  }
+                }
+              }
+            }
+          }
+        }
+      }
+    },
     "/panel/api/system/version": {
       "get": {
         "tags": [
           "System & Update"
         ],
-        "summary": "Current and latest version, changelog, release URL, deployment mode (isDocker / canSelfUpdate) and the update command when containerised. A failed GitHub call is reported in checkError instead of failing the request.",
+        "summary": "Current and latest version, changelog, release URL, deployment mode (isDocker / canSelfUpdate) and the update command when containerised. The answer is cached for five minutes; refresh=1 asks for a new check (still debounced). A failed GitHub call is reported in checkError instead of failing the request.",
         "operationId": "get_panel_api_system_version",
         "responses": {
           "200": {
@@ -16889,8 +17422,97 @@
         "tags": [
           "System & Update"
         ],
-        "summary": "Start an update. Docker mode answers with the docker compose command and started=false; native mode starts the updater and returns runId.",
+        "summary": "Start an update. Docker mode answers with the docker compose command and started=false; native mode starts the updater and returns runId. The updater installs the release the version check resolved.",
         "operationId": "post_panel_api_system_update",
+        "responses": {
+          "200": {
+            "description": "Successful response",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "properties": {
+                    "success": {
+                      "type": "boolean"
+                    },
+                    "msg": {
+                      "type": "string"
+                    },
+                    "obj": {}
+                  }
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/panel/api/system/update-settings": {
+      "get": {
+        "tags": [
+          "System & Update"
+        ],
+        "summary": "Legacy: the channel an earlier version stored and whether a read-only GitHub token is stored. The panel no longer reads either, and the token itself is never returned (only hasGithubToken and a masked hint).",
+        "operationId": "get_panel_api_system_update_settings",
+        "responses": {
+          "200": {
+            "description": "Successful response",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "properties": {
+                    "success": {
+                      "type": "boolean"
+                    },
+                    "msg": {
+                      "type": "string"
+                    },
+                    "obj": {}
+                  }
+                }
+              }
+            }
+          }
+        }
+      },
+      "post": {
+        "tags": [
+          "System & Update"
+        ],
+        "summary": "Legacy: store an update channel and/or a read-only GitHub token. Kept for older clients; the panel itself needs neither for this public repository. clearGithubToken removes a stored token.",
+        "operationId": "post_panel_api_system_update_settings",
+        "requestBody": {
+          "required": false,
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object",
+                "properties": {
+                  "channel": {
+                    "type": "string",
+                    "enum": [
+                      "stable",
+                      "dev"
+                    ],
+                    "description": "Release channel to follow."
+                  },
+                  "githubToken": {
+                    "type": "string",
+                    "description": "Read-only token; at most 255 characters."
+                  },
+                  "clearGithubToken": {
+                    "type": "boolean",
+                    "description": "Remove the stored token."
+                  }
+                }
+              },
+              "example": {
+                "channel": "stable"
+              }
+            }
+          }
+        },
         "responses": {
           "200": {
             "description": "Successful response",

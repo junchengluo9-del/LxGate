@@ -230,14 +230,18 @@ func resolveScriptPath() string {
 }
 
 // resolveDataDir keeps engine state (nodes, blacklist, tunnel configs, logs)
-// next to the install by default, and falls back to a checkout-local directory
-// when /opt is not writable (dev runs and tests).
+// next to the install by default, and falls back to a directory beside the
+// binary when /opt is not writable. The fallback must not be derived from
+// runtime.Caller: in a released binary that path is the build machine's source
+// tree, which does not exist on the host running the panel.
 func resolveDataDir() string {
 	if canWrite(filepath.Dir(DefaultDataDir)) {
 		return DefaultDataDir
 	}
-	if _, file, _, ok := runtime.Caller(0); ok {
-		return filepath.Join(filepath.Dir(file), "..", "..", "vpngate_data")
+	if exe, err := os.Executable(); err == nil {
+		if dir := filepath.Dir(exe); canWrite(dir) {
+			return filepath.Join(dir, "vpngate_data")
+		}
 	}
 	return filepath.Join(os.TempDir(), "lxgate-vpngate-data")
 }

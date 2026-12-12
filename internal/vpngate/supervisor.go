@@ -4,7 +4,6 @@ import (
 	"context"
 	"errors"
 	"fmt"
-	"io"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -85,7 +84,10 @@ type Supervisor struct {
 	logTail       []string
 
 	cancel context.CancelFunc
-	done   chan struct{}
+	// done belongs to the current run and is closed exactly once, by finish.
+	// started guards Start against a second run while one is still active.
+	done    chan struct{}
+	started bool
 }
 
 // NewSupervisor builds a supervisor. Nothing starts until Start is called.
@@ -114,15 +116,33 @@ func (s *Supervisor) Config() Config {
 
 // Start launches the engine in the background and returns immediately: the
 // panel must come up even when the engine can never run on this host.
+//
+// Start is idempotent and restartable: a panel restart stops and starts the
+// same process-wide supervisor, so a Start while a run is still active is
+// ignored, and every run gets its own done channel closed exactly once by
+// finish. A later Start can therefore never close a channel an earlier run
+// already closed.
 func (s *Supervisor) Start(ctx context.Context) {
-	if !s.cfg.Enabled {
-		s.setState(StateDisabled, "", "")
-		close(s.done)
+	s.mu.Lock()
+	if s.started {
+		s.mu.Unlock()
+		logger.Debugf("vpngate: engine supervisor already started")
 		return
 	}
-	if err := s.cfg.Validate(); err != nil {
+	s.started = true
+	done := make(chan struct{})
+	s.done = done
+	cfg := s.cfg
+	s.mu.Unlock()
+
+	if !cfg.Enabled {
+		s.setState(StateDisabled, "", "")
+		s.finish(done)
+		return
+	}
+	if err := cfg.Validate(); err != nil {
 		s.setState(StateUnavailable, err.Error(), "")
-		close(s.done)
+		s.finish(done)
 		logger.Warningf("vpngate: engine not started: %v", err)
 		return
 	}
@@ -135,7 +155,6 @@ func (s *Supervisor) Start(ctx context.Context) {
 	//
 	// EnsureEngine works on a copy and may repoint ScriptPath at the copy it
 	// just wrote; the result is stored under the lock every reader takes.
-	cfg := s.cfg
 	report := cfg.EnsureEngine()
 	s.mu.Lock()
 	s.cfg = cfg
@@ -147,7 +166,7 @@ func (s *Supervisor) Start(ctx context.Context) {
 	warning, err := cfg.CheckPrerequisites()
 	if err != nil {
 		s.setState(StateUnavailable, err.Error(), "")
-		close(s.done)
+		s.finish(done)
 		logger.Warningf("vpngate: engine not started: %v", err)
 		return
 	}
@@ -164,20 +183,38 @@ func (s *Supervisor) Start(ctx context.Context) {
 		logger.Warningf("vpngate: %s", warning)
 	}
 
-	go s.loop(runCtx)
+	go s.loop(runCtx, done)
+}
+
+// finish ends the current run: it marks the supervisor as not started and
+// closes that run's done channel. It is the only place a done channel is
+// closed, so Stop never waits on a channel a previous run already closed.
+func (s *Supervisor) finish(done chan struct{}) {
+	s.mu.Lock()
+	s.started = false
+	s.cancel = nil
+	s.mu.Unlock()
+	close(done)
 }
 
 // Stop terminates the engine and waits (bounded) for its process to exit.
+// It is safe to call more than once and returns immediately when no run is
+// active.
 func (s *Supervisor) Stop() {
 	s.mu.Lock()
 	cancel := s.cancel
+	done := s.done
+	started := s.started
 	s.cancel = nil
 	s.mu.Unlock()
 	if cancel != nil {
 		cancel()
 	}
+	if !started {
+		return
+	}
 	select {
-	case <-s.done:
+	case <-done:
 	case <-time.After(stopGrace + 4*time.Second):
 		logger.Warning("vpngate: engine did not stop in time")
 	}
@@ -244,8 +281,8 @@ func (s *Supervisor) Tail() []string {
 	return out
 }
 
-func (s *Supervisor) loop(ctx context.Context) {
-	defer close(s.done)
+func (s *Supervisor) loop(ctx context.Context, done chan struct{}) {
+	defer s.finish(done)
 	backoff := minRestartBackoff
 	for {
 		if ctx.Err() != nil {
@@ -291,17 +328,20 @@ func (s *Supervisor) loop(ctx context.Context) {
 }
 
 // runOnce starts the process, waits for the health probe, then blocks until the
-// process exits or ctx is cancelled.
+// process exits or ctx is cancelled. A probe that never answers ends the run:
+// the process is terminated so loop can restart it with backoff, instead of
+// leaving the state on "starting" forever.
 func (s *Supervisor) runOnce(ctx context.Context) error {
 	cmd := exec.Command(s.cfg.PythonBin, s.cfg.ScriptPath) // #nosec G204 -- configured interpreter and repo-shipped script
 	cmd.Dir = filepath.Dir(s.cfg.ScriptPath)
 	cmd.Env = append(os.Environ(), s.childEnv()...)
 	setSysProcAttr(cmd)
-	stdout, err := cmd.StdoutPipe()
-	if err != nil {
-		return fmt.Errorf("engine stdout pipe: %w", err)
-	}
-	cmd.Stderr = cmd.Stdout
+	// os/exec copies the child's output into this writer and cmd.Wait waits for
+	// that copy to finish, so the lines printed just before a crash are not lost
+	// to a pipe that Wait closed.
+	tail := &tailWriter{supervisor: s}
+	cmd.Stdout = tail
+	cmd.Stderr = tail
 	if err := cmd.Start(); err != nil {
 		return fmt.Errorf("start engine: %w", err)
 	}
@@ -315,67 +355,78 @@ func (s *Supervisor) runOnce(ctx context.Context) error {
 	s.logTail = nil
 	s.mu.Unlock()
 
-	go s.pump(stdout)
-
 	waitErr := make(chan error, 1)
 	go func() { waitErr <- cmd.Wait() }()
+
+	// The probe belongs to this run only: cancelling it when the run ends keeps
+	// a crashed engine from leaving a poller behind until the start timeout.
+	probeCtx, stopProbe := context.WithCancel(ctx)
+	defer stopProbe()
+	ready := make(chan error, 1)
+	go s.waitReady(probeCtx, ready)
 
 	// The process being up is not the same as the engine being usable: probe the
 	// loopback API before calling it running, so the UI never reports a tunnel
 	// that is not there.
-	ready := make(chan error, 1)
-	go s.waitReady(ctx, ready)
-
-waitReady:
 	for {
 		select {
 		case <-ctx.Done():
 			terminate(cmd, waitErr, stopGrace)
+			tail.Flush()
 			return nil
 		case err := <-waitErr:
+			tail.Flush()
 			return exitReason(err)
 		case err := <-ready:
 			if err != nil {
+				// The engine is up but its API never answered: end this run so
+				// the loop restarts it with backoff and the state can recover.
 				s.setReason(err.Error())
-			} else {
-				s.setState(StateRunning, "", "")
+				terminate(cmd, waitErr, stopGrace)
+				tail.Flush()
+				return err
 			}
-			break waitReady
+			s.setState(StateRunning, "", "")
 		}
-	}
-
-	select {
-	case <-ctx.Done():
-		terminate(cmd, waitErr, stopGrace)
-		return nil
-	case err := <-waitErr:
-		return exitReason(err)
 	}
 }
 
-// waitReady polls the engine's health endpoint until it answers or the start
-// timeout expires.
+// waitReady polls the engine's health endpoint until it answers, the run is
+// cancelled, or the start timeout expires. The interval backs off so a slow
+// engine is not hammered while it starts.
 func (s *Supervisor) waitReady(ctx context.Context, out chan<- error) {
 	timeout := s.cfg.StartTimeout
 	if timeout <= 0 {
 		timeout = defaultStartTimeout
 	}
 	deadline := time.Now().Add(timeout)
+	backoff := 250 * time.Millisecond
 	var lastErr error
-	for time.Now().Before(deadline) {
+	for {
 		if ctx.Err() != nil {
 			out <- ctx.Err()
 			return
 		}
-		ctxProbe, cancel := context.WithTimeout(ctx, 2*time.Second)
-		err := s.client.Health(ctxProbe)
+		probeCtx, cancel := context.WithTimeout(ctx, 2*time.Second)
+		err := s.client.Health(probeCtx)
 		cancel()
 		if err == nil {
 			out <- nil
 			return
 		}
 		lastErr = err
-		time.Sleep(250 * time.Millisecond)
+		if !time.Now().Before(deadline) {
+			break
+		}
+		select {
+		case <-ctx.Done():
+			out <- ctx.Err()
+			return
+		case <-time.After(backoff):
+		}
+		if backoff < 2*time.Second {
+			backoff *= 2
+		}
 	}
 	if lastErr == nil {
 		lastErr = errors.New("engine API did not become ready")
@@ -411,36 +462,47 @@ func (s *Supervisor) childEnv() []string {
 	}
 }
 
-func (s *Supervisor) pump(reader io.Reader) {
-	buf := make([]byte, 4096)
-	var carry string
+// tailWriter keeps the last lines of engine output for the UI. os/exec copies
+// the child's stdout and stderr into it and cmd.Wait waits for that copy, so
+// output printed right before an exit is never dropped.
+type tailWriter struct {
+	supervisor *Supervisor
+
+	mu    sync.Mutex
+	carry string
+}
+
+func (w *tailWriter) Write(p []byte) (int, error) {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	w.carry += string(p)
 	for {
-		n, err := reader.Read(buf)
-		if n > 0 {
-			carry += string(buf[:n])
-			for {
-				idx := strings.IndexByte(carry, '\n')
-				if idx < 0 {
-					break
-				}
-				line := strings.TrimSpace(carry[:idx])
-				carry = carry[idx+1:]
-				if line != "" {
-					s.appendLine(line)
-				}
-			}
-			if len(carry) > 4096 {
-				s.appendLine(strings.TrimSpace(carry))
-				carry = ""
-			}
+		idx := strings.IndexByte(w.carry, '\n')
+		if idx < 0 {
+			break
 		}
-		if err != nil {
-			if strings.TrimSpace(carry) != "" {
-				s.appendLine(strings.TrimSpace(carry))
-			}
-			return
+		line := strings.TrimSpace(w.carry[:idx])
+		w.carry = w.carry[idx+1:]
+		if line != "" {
+			w.supervisor.appendLine(line)
 		}
 	}
+	if len(w.carry) > 4096 {
+		w.supervisor.appendLine(strings.TrimSpace(w.carry))
+		w.carry = ""
+	}
+	return len(p), nil
+}
+
+// Flush emits a trailing line that never ended with a newline. It runs after
+// cmd.Wait returned, so no further Write can race with it.
+func (w *tailWriter) Flush() {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	if line := strings.TrimSpace(w.carry); line != "" {
+		w.supervisor.appendLine(line)
+	}
+	w.carry = ""
 }
 
 func (s *Supervisor) appendLine(line string) {

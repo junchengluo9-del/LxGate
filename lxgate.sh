@@ -1207,18 +1207,51 @@ install_firewall() {
     # Check if the firewall is inactive
     if ufw status | grep -q "Status: active"; then
         echo "Firewall is already active"
-    else
-        echo "Activating firewall..."
-        # Open the necessary ports
-        ufw allow ssh
-        ufw allow http
-        ufw allow https
-        ufw allow 2053/tcp #webPort
-        ufw allow 2096/tcp #subport
-
-        # Enable the firewall
-        ufw --force enable
+        return 0
     fi
+
+    # The panel port is chosen at install time (random by default), so the rules
+    # must come from the running configuration: allowing a hard-coded port would
+    # activate the firewall with the real panel port still blocked and lock the
+    # administrator out of the panel.
+    local panel_port
+    panel_port=$(${xui_folder}/lxgate setting -show true 2>/dev/null | awk -F': ' '$1=="port"{print $2; exit}')
+    if [[ ! "${panel_port}" =~ ^[0-9]+$ ]]; then
+        echo -e "${red}Could not read the panel port from ${xui_folder}/lxgate; leaving the firewall inactive.${plain}"
+        echo "Open the panel port yourself first, for example: ufw allow <port>/tcp"
+        return 1
+    fi
+
+    # SSH may listen on a non-default port: allow what sshd actually uses, so
+    # enabling the firewall cannot cut the administrator's own session.
+    local ssh_ports
+    ssh_ports=$(grep -oP '^[[:space:]]*Port[[:space:]]+\K[0-9]+' /etc/ssh/sshd_config 2>/dev/null | paste -sd, -)
+    [[ -z "${ssh_ports}" ]] && ssh_ports="22"
+
+    echo "Activating firewall..."
+    # Open the necessary ports
+    ufw allow ssh
+    local ssh_port
+    local -a ssh_port_list
+    IFS=',' read -ra ssh_port_list <<< "${ssh_ports}"
+    for ssh_port in "${ssh_port_list[@]}"; do
+        ufw allow "${ssh_port}/tcp"
+    done
+    ufw allow http
+    ufw allow https
+    ufw allow "${panel_port}/tcp" #webPort
+    ufw allow 2096/tcp #subport
+
+    echo -e "${yellow}Only SSH (${ssh_ports}), HTTP, HTTPS, the panel port (${panel_port}) and the default subscription port (2096) will be reachable.${plain}"
+    echo -e "${yellow}Every Xray inbound port must be opened separately (Firewall menu -> Open Ports), and so must a changed subscription port; otherwise those services stop working.${plain}"
+    read -rp "Enable the firewall now? [y/N] " confirm
+    if [[ ! "${confirm}" =~ ^[Yy]$ ]]; then
+        echo "Firewall left inactive."
+        return 0
+    fi
+
+    # Enable the firewall
+    ufw --force enable
 }
 
 open_ports() {

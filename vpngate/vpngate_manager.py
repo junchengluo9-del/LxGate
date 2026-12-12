@@ -117,7 +117,6 @@ def bounded_int(value: Any, default: int, min_value: int | None = None, max_valu
 
 API_URL = "https://www.vpngate.net/api/iphone/"
 MIRROR_SOURCES = [
-    "https://cdn.jsdelivr.net/gh/GeorgeXie2333/vpngate-list-mirror@latest/pool/servers.json",
     "https://cdn.jsdelivr.net/gh/GeorgeXie2333/vpngate-list-mirror@latest/data/vpngate.csv",
     "https://raw.githubusercontent.com/sinspired/VpngateAPI/main/servers.csv",
 ]
@@ -231,6 +230,24 @@ def read_json(path: Path, default: Any) -> Any:
             return json.loads(path.read_text(encoding="utf-8"))
         except (OSError, json.JSONDecodeError):
             return default
+
+def write_ui_config(config: dict[str, Any]) -> None:
+    """Replace ui_auth.json atomically and keep it private to the panel user.
+
+    Callers must hold lock: the routing persistence and several HTTP handlers
+    read-modify-write this file, so a plain write_text would both lose their
+    concurrent updates and leave a truncated file behind when the process dies
+    mid-write.
+    """
+    auth_file = DATA_DIR / "ui_auth.json"
+    DATA_DIR.mkdir(exist_ok=True, parents=True)
+    tmp = auth_file.with_suffix(auth_file.suffix + ".tmp")
+    tmp.write_text(json.dumps(config, ensure_ascii=False, indent=2), encoding="utf-8")
+    try:
+        tmp.chmod(0o600)
+    except OSError:
+        pass
+    tmp.replace(auth_file)
 
 import hashlib
 import hmac
@@ -397,12 +414,7 @@ def load_ui_config() -> dict[str, Any]:
             
         if not auth_file.exists() or updated:
             try:
-                DATA_DIR.mkdir(exist_ok=True, parents=True)
-                auth_file.write_text(json.dumps(config, ensure_ascii=False, indent=2), encoding="utf-8")
-                try:
-                    auth_file.chmod(0o600)
-                except OSError:
-                    pass
+                write_ui_config(config)
             except Exception:
                 pass
                 
@@ -476,9 +488,20 @@ def log_to_json(level: str, module: str, message: str) -> None:
         print(f"[Log Error] Failed to write JSON log: {e}", flush=True)
 
 def set_state(**updates: Any) -> None:
-    state = get_state()
-    state.update(updates)
-    write_json(STATE_FILE, state)
+    """Merge updates into state.json.
+
+    This runs on every OpenVPN handshake line and on every stage change, so it
+    stays cheap: it reads and writes the file directly instead of going through
+    get_state(), which also summarises the exits and walks /proc. Read, merge
+    and write happen in one critical section, so concurrent updates from the
+    probe, latency and HTTP threads cannot overwrite each other.
+    """
+    with lock:
+        state = read_json(STATE_FILE, {})
+        if not isinstance(state, dict):
+            state = {}
+        state.update(updates)
+        write_json(STATE_FILE, state)
 
 def read_nodes() -> list[dict[str, Any]]:
     raw = read_json(NODES_FILE, [])
@@ -520,8 +543,7 @@ def get_state() -> dict[str, Any]:
     # Multi-exit summary travels with the legacy state so the panel can render
     # the exit cards from the same poll that feeds the node table.
     try:
-        state["exits"] = exit_manager.summary()
-        state["memory"] = exit_manager.memory()
+        state["exits"], state["memory"] = cached_exit_state()
     except Exception as exc:
         print(f"[出口] 汇总失败: {exc}", flush=True)
         state.setdefault("exits", [])
@@ -1000,6 +1022,120 @@ def get_openvpn_version() -> float:
     _openvpn_version = 2.4
     return _openvpn_version
 
+# Directives a downloaded node config may keep. Everything else is dropped: the
+# node list is third-party data and openvpn runs it as root, so a config must
+# not be able to execute programs, rewrite the host routing table, load plugins
+# or touch files outside the tunnel.
+SAFE_OPENVPN_DIRECTIVES = frozenset(
+    {
+        "client",
+        "dev",
+        "dev-type",
+        "proto",
+        "remote",
+        "resolv-retry",
+        "nobind",
+        "persist-key",
+        "persist-tun",
+        "comp-lzo",
+        "comp-noadapt",
+        "compress",
+        "verb",
+        "mute",
+        "mute-replay-warnings",
+        "auth",
+        "cipher",
+        "keysize",
+        "data-ciphers",
+        "data-ciphers-fallback",
+        "ncp-ciphers",
+        "ncp-disable",
+        "tls-client",
+        "tls-version-min",
+        "tls-version-max",
+        "tls-cipher",
+        "tls-auth",
+        "tls-crypt",
+        "key-direction",
+        "auth-user-pass",
+        "auth-nocache",
+        "auth-retry",
+        "connect-retry",
+        "connect-retry-max",
+        "connect-timeout",
+        "explicit-exit-notify",
+        "sndbuf",
+        "rcvbuf",
+        "txqueuelen",
+        "fast-io",
+        "reneg-sec",
+        "reneg-bytes",
+        "keepalive",
+        "ping",
+        "ping-restart",
+        "ping-exit",
+        "inactive",
+        "float",
+        "lport",
+        "rport",
+        "tun-ipv6",
+        "remote-cert-tls",
+        "verify-x509-name",
+        "verify-hash",
+        "x509-track",
+        "pull",
+        "nice",
+        "replay",
+        "replay-window",
+        "tcp-nodelay",
+        "socket-flags",
+    }
+)
+
+# Inline blocks whose payload is certificate/key material and is kept verbatim.
+SAFE_OPENVPN_BLOCKS = frozenset({"ca", "cert", "key", "tls-auth", "tls-crypt"})
+
+
+def sanitize_openvpn_config(config_text: str) -> str:
+    """Return config_text with every directive outside the allowlist removed.
+
+    Node configs are decoded from the public VPNGate list and its mirrors, then
+    written to disk and handed to openvpn, which runs as root. A config that
+    keeps ``script-security`` plus ``up``/``down``/``route-up``/``ipchange``
+    would run an attacker-chosen program as root, ``route``/``redirect-gateway``
+    would rewrite the host's main routing table (``--route-nopull`` only ignores
+    routes the server pushes), and ``plugin``/``cd``/``chroot``/``management``
+    would reach outside the tunnel. Only the directives a client config needs to
+    establish the tunnel are kept; inline certificate blocks pass through
+    untouched.
+    """
+    if not config_text:
+        return ""
+
+    kept: list[str] = []
+    open_block: str | None = None
+    for raw_line in config_text.splitlines():
+        line = raw_line.strip()
+        if open_block is not None:
+            kept.append(raw_line)
+            if line.lower().startswith(f"</{open_block}"):
+                open_block = None
+            continue
+        if not line or line.startswith("#") or line.startswith(";"):
+            continue
+        if line.startswith("<"):
+            tag = line[1:].split(">", 1)[0].strip().lower()
+            if tag in SAFE_OPENVPN_BLOCKS and line.endswith(">"):
+                open_block = tag
+                kept.append(raw_line)
+            continue
+        directive = line.split(None, 1)[0].lstrip("-").lower()
+        if directive in SAFE_OPENVPN_DIRECTIVES:
+            kept.append(raw_line)
+
+    return "\n".join(kept) + "\n"
+
+
 def openvpn_command(config_file: str, route_nopull: bool, dev: str | None = None) -> list[str]:
     dev = dev or OPENVPN_DEV
     command = split_openvpn_command()
@@ -1026,6 +1162,12 @@ def openvpn_command(config_file: str, route_nopull: bool, dev: str | None = None
             "--auth-user-pass",
             str(AUTH_FILE),
             "--auth-nocache",
+            # Second line of defence behind sanitize_openvpn_config: no
+            # user-defined script may run, and no route from the config or the
+            # server may be installed into the host's routing tables.
+            "--script-security",
+            "1",
+            "--route-noexec",
         ]
     )
     
@@ -1248,12 +1390,16 @@ def run_openvpn_until_ready(config_file: str, keep_alive: bool, route_nopull: bo
     return ok, message, process
 
 
-def setup_policy_routing(interface: str | None = None, table: int | None = None) -> None:
+def setup_policy_routing(interface: str | None = None, table: int | None = None) -> bool:
     """Give one tunnel interface its own policy-routing table.
 
     Multi-exit calls this once per exit: interface lxgtunN gets table 100+N-1,
     so two tunnels never share `oif` rules or a default route and traffic that
     leaves through one exit cannot fall into another exit's table.
+
+    Returns whether the rule and route are in place: without them the tunnel
+    carries no traffic, so the caller must roll the connection back instead of
+    reporting it as connected.
     """
     interface = interface or OPENVPN_DEV
     table_no = int(table) if table else 100
@@ -1288,6 +1434,7 @@ def setup_policy_routing(interface: str | None = None, table: int | None = None)
     if not success:
         print(f"[路由配置失败] [错误代码 3003] [ERR_ROUTE_TABLE_ADD_FAILED] 策略路由配置失败（网卡 {interface} / 路由表 {table_text}）。原因: 无法向路由表添加默认路由，这可能会导致通过 VPN 接口的出站路由无法正常解析。请检查系统是否支持策略路由、iproute2 工具是否完整，以及是否具有 root 权限。", flush=True)
         log_to_json("ERROR", "Routing", f"[错误代码 3003] [ERR_ROUTE_TABLE_ADD_FAILED] 策略路由配置失败（网卡 {interface} / 路由表 {table_text}）。原因: 无法向路由表添加默认路由")
+    return success
 
 def cleanup_policy_routing(table: int | None = None) -> None:
     table_text = str(int(table) if table else 100)
@@ -1546,23 +1693,25 @@ class ExitManager:
 
     def _persist_routing(self, slot_id: str, routing: dict[str, Any]) -> None:
         if slot_id == EXIT_DEFAULT_ID:
-            ui_cfg = load_ui_config()
-            for key in (
-                "routing_mode",
-                "force_country",
-                "routing_ip_type",
-                "fav_fail_fallback",
-                "favorite_node_ids",
-                "fixed_node_id",
-                "connection_enabled",
-            ):
-                if key in routing:
-                    ui_cfg[key] = routing[key]
-            ui_cfg.pop("enable_force_country", None)
-            DATA_DIR.mkdir(exist_ok=True, parents=True)
-            (DATA_DIR / "ui_auth.json").write_text(
-                json.dumps(ui_cfg, ensure_ascii=False, indent=2), encoding="utf-8"
-            )
+            # Read, merge and write in one critical section with an atomic
+            # replace: HTTP handlers update the same file under the lock, so a
+            # plain write_text would drop their updates and can truncate the
+            # file when the process dies mid-write.
+            with lock:
+                ui_cfg = load_ui_config()
+                for key in (
+                    "routing_mode",
+                    "force_country",
+                    "routing_ip_type",
+                    "fav_fail_fallback",
+                    "favorite_node_ids",
+                    "fixed_node_id",
+                    "connection_enabled",
+                ):
+                    if key in routing:
+                        ui_cfg[key] = routing[key]
+                ui_cfg.pop("enable_force_country", None)
+                write_ui_config(ui_cfg)
             return
         with self._state_lock:
             stored = self._slots.get(slot_id)
@@ -1751,6 +1900,22 @@ class ExitManager:
             name=f"proxy-{slot_id}",
         ).start()
 
+    def stop_proxy(self, slot_id: str) -> None:
+        """Stop this exit's proxy listener so its port is released again.
+
+        Deleting an exit must not leave the accept loop running: the port would
+        stay bound, connections would keep being accepted and the thread would
+        never exit.
+        """
+        slot = self.slot(slot_id)
+        runtime = self.runtime(slot_id)
+        resources = exit_resources(slot["slot"])
+        with self._state_lock:
+            was_started = runtime.proxy_started
+            runtime.proxy_started = False
+        if was_started:
+            proxy_server.stop_proxy_server(resources["proxyPort"])
+
     def start(self) -> None:
         """Boot: load slots and make every configured exit's proxy listen."""
         self.load()
@@ -1859,6 +2024,7 @@ class ExitManager:
         if slot_id == EXIT_DEFAULT_ID or slot["slot"] == 1:
             raise RuntimeError("默认出口（出口 1）不能删除：它承载原有的入站与 vpngate-out 出站")
         self.disconnect(slot_id)
+        self.stop_proxy(slot_id)
         with self._state_lock:
             self._slots.pop(slot_id, None)
             self._runtimes.pop(slot_id, None)
@@ -2007,7 +2173,7 @@ class ExitManager:
             config_path = Path(node.get("config_file") or (CONFIG_DIR / f"{safe_name(node_id)}.ovpn"))
             try:
                 CONFIG_DIR.mkdir(exist_ok=True, parents=True)
-                config_path.write_text(node.get("config_text") or "", encoding="utf-8")
+                config_path.write_text(sanitize_openvpn_config(node.get("config_text") or ""), encoding="utf-8")
             except Exception as exc:
                 raise RuntimeError(f"写入出口配置失败: {exc}")
 
@@ -2033,7 +2199,25 @@ class ExitManager:
             self._sync_legacy(slot_id)
 
             self.set_stage(slot_id, "route", f"正在配置策略路由（table {resources['table']} / {resources['dev']}）...")
-            setup_policy_routing(resources["dev"], resources["table"])
+            if not setup_policy_routing(resources["dev"], resources["table"]):
+                # Without the policy rule the tunnel carries no traffic: roll the
+                # half-open connection back instead of reporting it as connected
+                # and leaving the exit in a state the health sweep has to discover.
+                message = (
+                    f"[错误代码 3003] [ERR_ROUTE_TABLE_ADD_FAILED] 策略路由配置失败"
+                    f"（网卡 {resources['dev']} / 路由表 {resources['table']}），已回滚本次连接"
+                )
+                stop_process(process)
+                runtime.process = None
+                runtime.node_id = ""
+                runtime.connected_at = 0.0
+                cleanup_policy_routing(resources["table"])
+                self._mark_node_unavailable(node_id, message)
+                runtime.last_error = message
+                runtime.stage = "idle"
+                self._sync_legacy(slot_id)
+                log_to_json("ERROR", "VPN", f"[{slot['name']}] 连接节点 {node_id} 失败: {message}")
+                raise RuntimeError(message)
 
             latency = 0
             try:
@@ -2402,12 +2586,13 @@ class ExitManager:
             self.schedule_connect(slot_id, target, "检测到该出口的隧道已退出，正在恢复")
 
     # ---------------- reporting ----------------
-    def status_for(self, slot_id: str) -> dict[str, Any]:
+    def status_for(self, slot_id: str, nodes: list[dict[str, Any]] | None = None) -> dict[str, Any]:
         slot = self.slot(slot_id)
         runtime = self.runtime(slot_id)
         resources = exit_resources(slot["slot"])
         node: dict[str, Any] = {}
-        nodes = read_nodes()
+        if nodes is None:
+            nodes = read_nodes()
         node_id = runtime.node_id or ""
         if node_id:
             found = next((item for item in nodes if item.get("id") == node_id), None)
@@ -2451,7 +2636,11 @@ class ExitManager:
         }
 
     def summary(self) -> list[dict[str, Any]]:
-        return [self.status_for(slot["id"]) for slot in self.slots()]
+        # One parse of nodes.json serves every slot: the file carries a full
+        # OpenVPN profile per node, so reading it once per slot made a single
+        # poll cost N parses of a multi-megabyte file.
+        nodes = read_nodes()
+        return [self.status_for(slot["id"], nodes) for slot in self.slots()]
 
     def memory(self) -> dict[str, Any]:
         return memory_budget(self.active_count(), len(self.slots()))
@@ -2461,6 +2650,25 @@ class ExitManager:
 
 
 exit_manager = ExitManager()
+
+# Exit summary and memory budget, recomputed at most once per second. get_state
+# and the nodes/exits endpoints all ask for both, and computing them parses
+# nodes.json and walks /proc; without this a panel poll plus the engine's own
+# threads redo that work many times per second.
+EXIT_SUMMARY_TTL_SECONDS = 1.0
+_exit_state_cache: tuple[float, list[dict[str, Any]], dict[str, Any]] | None = None
+
+
+def cached_exit_state() -> tuple[list[dict[str, Any]], dict[str, Any]]:
+    global _exit_state_cache
+    now = time.monotonic()
+    cached = _exit_state_cache
+    if cached is not None and now - cached[0] < EXIT_SUMMARY_TTL_SECONDS:
+        return cached[1], cached[2]
+    exits = exit_manager.summary()
+    memory = exit_manager.memory()
+    _exit_state_cache = (now, exits, memory)
+    return exits, memory
 
 
 def stop_active_openvpn() -> None:
@@ -2614,12 +2822,22 @@ def sort_all_nodes(nodes: list[dict[str, Any]]) -> list[dict[str, Any]]:
 active_test_indexes = set()
 test_indexes_lock = threading.Lock()
 
+def test_dev_name(idx: int) -> str:
+    """Tunnel device a probe index maps to, using the configured device prefix."""
+    match = re.search(r"(\d+)$", OPENVPN_DEV)
+    prefix = OPENVPN_DEV[: match.start()] if match else OPENVPN_DEV
+    return f"{prefix}{idx}"
+
 def get_free_test_index() -> int:
+    # A probe must not ask for a device an exit already owns: openvpn fails with
+    # EBUSY and the node is recorded as unavailable even though it is fine.
+    taken = {exit_resources(slot["slot"])["dev"] for slot in exit_manager.slots()}
     with test_indexes_lock:
         for idx in range(2, 100):
-            if idx not in active_test_indexes:
-                active_test_indexes.add(idx)
-                return idx
+            if idx in active_test_indexes or test_dev_name(idx) in taken:
+                continue
+            active_test_indexes.add(idx)
+            return idx
         raise RuntimeError("没有可用的 OpenVPN 测试网卡编号，请稍后重试")
 
 def release_test_index(idx: int) -> None:
@@ -2644,7 +2862,7 @@ def test_node_by_id(node_id: str) -> dict[str, Any]:
     temp_path = test_config_path(node_id)
     try:
         CONFIG_DIR.mkdir(exist_ok=True, parents=True)
-        temp_path.write_text(config_text, encoding="utf-8")
+        temp_path.write_text(sanitize_openvpn_config(config_text), encoding="utf-8")
     except Exception as e:
         raise RuntimeError(f"Failed to write temp config file: {e}")
 
@@ -2653,7 +2871,7 @@ def test_node_by_id(node_id: str) -> dict[str, Any]:
     idx = None
     try:
         idx = get_free_test_index()
-        ok, message, _ = run_openvpn_until_ready(str(temp_path), keep_alive=False, route_nopull=True, timeout=8, dev=f"tun{idx}")
+        ok, message, _ = run_openvpn_until_ready(str(temp_path), keep_alive=False, route_nopull=True, timeout=8, dev=test_dev_name(idx))
     finally:
         if idx is not None:
             release_test_index(idx)
@@ -2717,7 +2935,7 @@ def test_multiple_nodes(node_ids: list[str]) -> list[dict[str, Any]]:
         temp_path = test_config_path(node_id)
         try:
             CONFIG_DIR.mkdir(exist_ok=True, parents=True)
-            temp_path.write_text(config_text, encoding="utf-8")
+            temp_path.write_text(sanitize_openvpn_config(config_text), encoding="utf-8")
         except Exception as e:
             return {
                 "id": node_id,
@@ -2737,7 +2955,7 @@ def test_multiple_nodes(node_ids: list[str]) -> list[dict[str, Any]]:
         tun_idx = None
         try:
             tun_idx = get_free_test_index()
-            dev_name = f"tun{tun_idx}"
+            dev_name = test_dev_name(tun_idx)
             ok, message, _ = run_openvpn_until_ready(str(temp_path), keep_alive=False, route_nopull=True, timeout=8, dev=dev_name)
         finally:
             if tun_idx is not None:
@@ -3158,7 +3376,7 @@ def maintain_valid_nodes(force: bool = False) -> str:
                 config_path = Path(n["config_file"])
                 if not config_path.exists():
                     try:
-                        config_path.write_text(n["config_text"], encoding="utf-8")
+                        config_path.write_text(sanitize_openvpn_config(n["config_text"]), encoding="utf-8")
                     except Exception:
                         pass
                         
@@ -3186,10 +3404,9 @@ def maintain_valid_nodes(force: bool = False) -> str:
         test_multiple_nodes(to_test_ids)
         is_connecting = False
         
+        switch_needed = False
         with lock:
             merged = read_nodes()
-            
-            # Identify available, unavailable, and active nodes
             available_nodes = [n["id"] for n in merged if n.get("probe_status") == "available"]
             unavailable_nodes = [n["id"] for n in merged if n.get("probe_status") == "unavailable"]
             active_node = next((n["id"] for n in merged if n.get("active")), "无")
@@ -3217,7 +3434,14 @@ def maintain_valid_nodes(force: bool = False) -> str:
                     if routing_mode != "fixed_ip":
                         available_candidates = select_routing_candidates(merged, ui_cfg)
                         if available_candidates:
-                            auto_switch_node()
+                            switch_needed = True
+
+        # Outside the lock: auto_switch_node runs OpenVPN, configures policy
+        # routing and probes the exit, which takes tens of seconds. Holding the
+        # shared lock for that blocks every log write, every state read and every
+        # API request, and stalls the other exits' OpenVPN log readers.
+        if switch_needed:
+            auto_switch_node()
 
         # Every exit is checked: one whose running node no longer fits its saved
         # policy moves onto a matching node, and one whose tunnel died is
@@ -7761,7 +7985,10 @@ class Handler(BaseHTTPRequestHandler):
         # cookie would, without ever exposing the engine to the network.
         if LXGATE_API_TOKEN:
             presented = (self.headers.get(LXGATE_AUTH_HEADER) or "").strip()
-            if presented and hmac.compare_digest(presented, LXGATE_API_TOKEN):
+            # Headers arrive latin-1 decoded, so a raw high byte becomes a
+            # non-ASCII string that compare_digest refuses with a TypeError;
+            # reject it here instead of letting the request die unhandled.
+            if presented and presented.isascii() and hmac.compare_digest(presented, LXGATE_API_TOKEN):
                 return True
             if EMBEDDED_MODE:
                 return False
@@ -7880,7 +8107,8 @@ class Handler(BaseHTTPRequestHandler):
             # A node is "active" when any exit runs on it; the per-node list says
             # which exits, so the table can show "in use by 出口 2" instead of a
             # single boolean that hides a second tunnel.
-            exit_status = {item["id"]: item for item in exit_manager.summary()}
+            exits_now, _ = cached_exit_state()
+            exit_status = {item["id"]: item for item in exits_now}
             in_use: dict[str, list[dict[str, Any]]] = {}
             for item in exit_status.values():
                 node_key = item.get("nodeId") or ""
@@ -7922,9 +8150,10 @@ class Handler(BaseHTTPRequestHandler):
                 stripped_nodes.append(stripped)
             self.send_json({"nodes": stripped_nodes, "state": get_state()})
         elif effective_path in ("/api/exits", "/api/exits/list"):
-            self.send_json({"ok": True, "exits": exit_manager.summary(), "memory": exit_manager.memory()})
+            exits_now, memory_now = cached_exit_state()
+            self.send_json({"ok": True, "exits": exits_now, "memory": memory_now})
         elif effective_path == "/api/exits/memory":
-            self.send_json({"ok": True, "memory": exit_manager.memory()})
+            self.send_json({"ok": True, "memory": cached_exit_state()[1]})
         elif effective_path.startswith("/configs/"):
             filename = urllib.parse.unquote(effective_path.removeprefix("/configs/"))
             with lock:
@@ -8021,8 +8250,9 @@ class Handler(BaseHTTPRequestHandler):
                 "details": f"上次心跳: {time.strftime('%Y-%m-%d %H:%M:%S', time.localtime(last_pinger_heartbeat)) if last_pinger_heartbeat > 0 else '等待启动'}",
                 "error": "" if pinger_ok else "线程可能已中止，无法实时刷新活动节点的 Ping 延迟。"
             }
+            exits_now, memory_now = cached_exit_state()
             exit_services = []
-            for status in exit_manager.summary():
+            for status in exits_now:
                 if status["slot"] == 1:
                     continue
                 exit_services.append(
@@ -8047,8 +8277,8 @@ class Handler(BaseHTTPRequestHandler):
                     checker_status,
                     pinger_status
                 ],
-                "exits": exit_manager.summary(),
-                "memory": exit_manager.memory(),
+                "exits": exits_now,
+                "memory": memory_now,
             })
         elif effective_path == "/api/logs":
             logs_dir = DATA_DIR / "logs"
@@ -8083,9 +8313,10 @@ class Handler(BaseHTTPRequestHandler):
             except Exception as exc:
                 self.send_json({"ok": False, "error": str(exc)}, HTTPStatus.INTERNAL_SERVER_ERROR)
         elif effective_path in ("/api/exits", "/api/exits/list"):
-            self.send_json({"ok": True, "exits": exit_manager.summary(), "memory": exit_manager.memory()})
+            exits_now, memory_now = cached_exit_state()
+            self.send_json({"ok": True, "exits": exits_now, "memory": memory_now})
         elif effective_path == "/api/exits/memory":
-            self.send_json({"ok": True, "memory": exit_manager.memory()})
+            self.send_json({"ok": True, "memory": cached_exit_state()[1]})
         else:
             self.send_json({"error": "not found"}, HTTPStatus.NOT_FOUND)
 
@@ -8217,8 +8448,7 @@ class Handler(BaseHTTPRequestHandler):
                 auth_file = DATA_DIR / "ui_auth.json"
                 reauth_required = new_username != expected_username or password_changed
                 with lock:
-                    DATA_DIR.mkdir(exist_ok=True, parents=True)
-                    auth_file.write_text(json.dumps(ui_cfg, ensure_ascii=False, indent=2), encoding="utf-8")
+                    write_ui_config(ui_cfg)
                     if reauth_required:
                         active_sessions.clear()
                 
@@ -8288,8 +8518,7 @@ class Handler(BaseHTTPRequestHandler):
                 
                 auth_file = DATA_DIR / "ui_auth.json"
                 with lock:
-                    DATA_DIR.mkdir(exist_ok=True, parents=True)
-                    auth_file.write_text(json.dumps(ui_cfg, ensure_ascii=False, indent=2), encoding="utf-8")
+                    write_ui_config(ui_cfg)
                 
                 restart_needed = (new_proxy_port_int != expected_proxy_port)
                 if restart_needed:
@@ -8332,8 +8561,7 @@ class Handler(BaseHTTPRequestHandler):
                 
                 auth_file = DATA_DIR / "ui_auth.json"
                 with lock:
-                    DATA_DIR.mkdir(exist_ok=True, parents=True)
-                    auth_file.write_text(json.dumps(ui_cfg, ensure_ascii=False, indent=2), encoding="utf-8")
+                    write_ui_config(ui_cfg)
 
                 # Saving a policy is not the same as applying it: say what the
                 # new policy means for the node that is up right now, and switch
@@ -8374,8 +8602,7 @@ class Handler(BaseHTTPRequestHandler):
                 ui_cfg["favorite_node_ids"] = fav_ids
                 auth_file = DATA_DIR / "ui_auth.json"
                 with lock:
-                    DATA_DIR.mkdir(exist_ok=True, parents=True)
-                    auth_file.write_text(json.dumps(ui_cfg, ensure_ascii=False, indent=2), encoding="utf-8")
+                    write_ui_config(ui_cfg)
                 
                 self.send_json({"ok": True, "favorite_node_ids": fav_ids})
             except Exception as exc:
@@ -8448,8 +8675,7 @@ class Handler(BaseHTTPRequestHandler):
                     ui_cfg["connection_enabled"] = False
                     auth_file = DATA_DIR / "ui_auth.json"
                     with lock:
-                        DATA_DIR.mkdir(exist_ok=True, parents=True)
-                        auth_file.write_text(json.dumps(ui_cfg, ensure_ascii=False, indent=2), encoding="utf-8")
+                        write_ui_config(ui_cfg)
                 result = exit_manager.disconnect(exit_id)
                 global last_active_ping_time, last_active_latency
                 if exit_id == EXIT_DEFAULT_ID:
